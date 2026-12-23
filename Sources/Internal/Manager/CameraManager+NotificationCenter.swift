@@ -9,29 +9,39 @@
 //  Copyright ©2024 Mijick. All rights reserved.
 
 
+import AVFoundation
 import Foundation
 
 @MainActor class CameraManagerNotificationCenter {
     private(set) var parent: CameraManager!
+    private var interruptionObserver: NSObjectProtocol?
 }
 
 // MARK: Setup
 extension CameraManagerNotificationCenter {
     func setup(parent: CameraManager) {
+        reset()
         self.parent = parent
-        NotificationCenter.default.addObserver(self, selector: #selector(handleSessionWasInterrupted), name: .AVCaptureSessionWasInterrupted, object: parent.captureSession)
-    }
-}
-private extension CameraManagerNotificationCenter {
-    @objc func handleSessionWasInterrupted() {
-        parent.attributes.lightMode = .off
-        parent.videoOutput.reset()
+        guard let session = parent.captureSession as? AVCaptureSession else { return }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: .AVCaptureSessionWasInterrupted, object: session, queue: .main
+        ) { [weak self] notification in
+            // Capture the source before crossing to the main actor. A queued old
+            // interruption must never interrupt the next take after a retake.
+            guard let source = notification.object as? AVCaptureSession else { return }
+            Task { @MainActor [weak self] in
+                guard let self, parent.isCurrentCaptureSession(source) else { return }
+                parent.attributes.lightMode = .off
+                parent.videoOutput.interrupt()
+            }
+        }
     }
 }
 
 // MARK: Reset
 extension CameraManagerNotificationCenter {
     func reset() {
-        NotificationCenter.default.removeObserver(self, name: .AVCaptureSessionWasInterrupted, object: parent?.captureSession)
+        if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+        interruptionObserver = nil
     }
 }

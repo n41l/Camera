@@ -121,7 +121,7 @@ private extension MCamera {
     func createCameraScreen() -> some View {
         config.cameraScreen(manager, namespace, config.closeMCameraAction)
             .erased()
-            .onAppear(perform: onCameraAppear)
+            .task { await onCameraAppear() }
             .onDisappear(perform: onCameraDisappear)
     }
 }
@@ -155,12 +155,11 @@ private extension MCamera {
 
 // MARK: Camera Screen
 private extension MCamera {
-    func onCameraAppear() { Task {
+    func onCameraAppear() async {
         do {
-            try await manager.setup()
-            lockScreenOrientation(.portrait)
+            if try await manager.setup(), !Task.isCancelled { lockScreenOrientation(.portrait) }
         } catch { print("(MijickCamera) ERROR DURING SETUP: \(error)") }
-    }}
+    }
     func onCameraDisappear() {
         manager.cancel()
     }

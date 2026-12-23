@@ -13,12 +13,24 @@
 import SwiftUI
 import MijickTimer
 
+public enum MCameraVideoRecordingState: Equatable, Sendable {
+    case idle, starting, recording, finishing, failed
+}
+
 @MainActor class CameraManagerVideoOutput: NSObject {
     private(set) var parent: CameraManager!
     private(set) var output: AVCaptureMovieFileOutput = .init()
     private(set) var timer: MTimer = .init(.camera)
     private(set) var recordingTime: MTime = .zero
     private(set) var firstRecordedFrame: UIImage?
+    private(set) var state: MCameraVideoRecordingState = .idle
+    private var activeURL: URL?
+
+    private func updateState(_ value: MCameraVideoRecordingState) {
+        guard state != value else { return }
+        state = value
+        parent?.objectWillChange.send()
+    }
 }
 
 // MARK: Setup
@@ -33,7 +45,19 @@ extension CameraManagerVideoOutput {
 // MARK: Reset
 extension CameraManagerVideoOutput {
     func reset() {
+        // A closed camera invalidates all later callbacks from its previous recording.
+        activeURL = nil
+        if output.isRecording { output.stopRecording() }
+        // Each camera session owns a new file output. The previous output may
+        // still deliver its final delegate callback after the session is closed.
+        output = .init()
         timer.reset()
+        updateState(.idle)
+    }
+
+    func interrupt() {
+        // A successful partial file can still arrive via the delegate after interruption.
+        _ = stopRecording()
     }
 }
 
@@ -42,24 +66,41 @@ extension CameraManagerVideoOutput {
 
 
 
-// MARK: Toggle
+// MARK: Explicit recording commands
 extension CameraManagerVideoOutput {
-    func toggleRecording() { switch output.isRecording {
-        case true: stopRecording()
-        case false: startRecording()
-    }}
-}
+    func toggleRecording() {
+        switch state {
+        case .idle, .failed: _ = startRecording()
+        case .starting, .recording: _ = stopRecording()
+        case .finishing: break
+        }
+    }
 
-// MARK: Start Recording
-private extension CameraManagerVideoOutput {
-    func startRecording() {
-        guard let url = prepareUrlForVideoRecording() else { return }
-
+    func startRecording() -> Bool {
+        guard state == .idle || state == .failed, !output.isRecording,
+              let connection = output.connection(with: .video), connection.isActive, connection.isEnabled,
+              let url = prepareUrlForVideoRecording() else { return false }
+        activeURL = url
         configureOutput()
         storeLastFrame()
+        recordingTime = .zero
+        updateState(.starting)
         output.startRecording(to: url, recordingDelegate: self)
-        startRecordingTimer()
-        parent.objectWillChange.send()
+        return true
+    }
+
+    func stopRecording() -> Bool {
+        switch state {
+        case .starting, .recording:
+            updateState(.finishing)
+            if output.isRecording { output.stopRecording() }
+            timer.reset()
+            return true
+        case .finishing:
+            return true
+        case .idle, .failed:
+            return false
+        }
     }
 }
 private extension CameraManagerVideoOutput {
@@ -89,29 +130,57 @@ private extension CameraManagerVideoOutput {
     }
 }
 
-// MARK: Stop Recording
-private extension CameraManagerVideoOutput {
-    func stopRecording() {
-        presentLastFrame()
-        output.stopRecording()
-        timer.reset()
-    }
-}
-private extension CameraManagerVideoOutput {
-    func presentLastFrame() {
-        let firstRecordedFrame = MCameraMedia(data: firstRecordedFrame)
-        parent.setCapturedMedia(firstRecordedFrame)
-    }
-}
-
 // MARK: Receive Data
 extension CameraManagerVideoOutput: @preconcurrency AVCaptureFileOutputRecordingDelegate {
-    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: (any Error)?) { Task {
-        let videoURL = try await prepareVideo(outputFileURL: outputFileURL, cameraFilters: parent.attributes.cameraFilters)
-        let capturedVideo = MCameraMedia(data: videoURL)
+    func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL,
+                    from connections: [AVCaptureConnection]) { Task {
+        guard self.output === output, activeURL == fileURL else {
+            if output.isRecording { output.stopRecording() }
+            return
+        }
+        if state == .finishing {
+            // A stop may have been requested before AVFoundation confirmed the start.
+            if self.output.isRecording { self.output.stopRecording() }
+            return
+        }
+        guard state == .starting else { return }
+        startRecordingTimer()
+        updateState(.recording)
+    }}
 
-        await Task.sleep(seconds: Animation.duration)
-        parent.setCapturedMedia(capturedVideo)
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
+                    from connections: [AVCaptureConnection], error: (any Error)?) { Task {
+        guard self.output === output, activeURL == outputFileURL else {
+            try? FileManager.default.removeItem(at: outputFileURL)
+            return
+        }
+        timer.reset()
+        updateState(.finishing)
+        // Some interruptions report an error alongside a successfully finalized movie.
+        let validDespiteError = (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true
+        guard error == nil || validDespiteError else {
+            activeURL = nil
+            try? FileManager.default.removeItem(at: outputFileURL)
+            updateState(.failed)
+            return
+        }
+        do {
+            let videoURL = try await prepareVideo(outputFileURL: outputFileURL, cameraFilters: parent.attributes.cameraFilters)
+            await Task.sleep(seconds: Animation.duration)
+            guard activeURL == outputFileURL else {
+                try? FileManager.default.removeItem(at: videoURL)
+                if videoURL != outputFileURL { try? FileManager.default.removeItem(at: outputFileURL) }
+                return
+            }
+            activeURL = nil
+            updateState(.idle)
+            parent.setCapturedMedia(MCameraMedia(data: videoURL))
+        } catch {
+            guard activeURL == outputFileURL else { return }
+            activeURL = nil
+            try? FileManager.default.removeItem(at: outputFileURL)
+            updateState(.failed)
+        }
     }}
 }
 private extension CameraManagerVideoOutput {
