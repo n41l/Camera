@@ -34,6 +34,8 @@ import AVKit
     private(set) var permissionsManager: CameraManagerPermissionsManager = .init()
     private(set) var motionManager: CameraManagerMotionManager = .init()
     private(set) var notificationCenterManager: CameraManagerNotificationCenter = .init()
+    private var lifecycleGeneration = UUID()
+    private var sessionStartTask: Task<Void, Never>?
 
     // MARK: Initializer
     init<CS: CaptureSession, CDI: CaptureDeviceInput>(captureSession: CS, captureDeviceInputType: CDI.Type) {
@@ -58,8 +60,15 @@ extension CameraManager {
 
 // MARK: Setup
 extension CameraManager {
-    func setup() async throws(MCameraError) {
+    @discardableResult
+    func setup() async throws(MCameraError) -> Bool {
+        let generation = lifecycleGeneration
+        // If the previous camera was closed while startRunning was in flight, allow
+        // that task to finish and stop its own session before configuring the new one.
+        if let previousStart = sessionStartTask { await previousStart.value }
+        guard lifecycleGeneration == generation, !Task.isCancelled else { return false }
         try await permissionsManager.requestAccess(parent: self)
+        guard lifecycleGeneration == generation, !Task.isCancelled else { return false }
 
         setupCameraLayer()
         try setupDeviceInputs()
@@ -70,7 +79,26 @@ extension CameraManager {
         try cameraMetalView.setup(parent: self)
         cameraGridView.setup(parent: self)
 
-        startSession()
+        guard let device = getCameraInput()?.device else { return false }
+        let session = captureSession
+        let startTask = Task.detached {
+            guard !Task.isCancelled else { return }
+            session.startRunning()
+            if Task.isCancelled { _ = session.stopRunningAndReturnNewInstance() }
+        }
+        sessionStartTask = startTask
+        await withTaskCancellationHandler {
+            await startTask.value
+        } onCancel: {
+            startTask.cancel()
+        }
+        guard lifecycleGeneration == generation, !Task.isCancelled else { return false }
+        sessionStartTask = nil
+        do { try setupDevice(device) }
+        catch { throw .cannotSetupInput }
+        resetAttributes(device: device)
+        cameraMetalView.performCameraEntranceAnimation()
+        return true
     }
 }
 private extension CameraManager {
@@ -96,14 +124,6 @@ private extension CameraManager {
 
         try captureSession.add(output: captureVideoOutput)
     }
-    func startSession() { Task {
-        guard let device = getCameraInput()?.device else { return }
-
-        try await startCaptureSession()
-        try setupDevice(device)
-        resetAttributes(device: device)
-        cameraMetalView.performCameraEntranceAnimation()
-    }}
 }
 private extension CameraManager {
     func getAudioInput() -> (any CaptureDeviceInput)? {
@@ -114,9 +134,6 @@ private extension CameraManager {
         let captureDeviceInputType = type(of: deviceInput)
         let audioInput = captureDeviceInputType.get(mediaType: .audio, position: .unspecified)
         return audioInput
-    }
-    nonisolated func startCaptureSession() async throws {
-        await captureSession.startRunning()
     }
     func setupDevice(_ device: any CaptureDevice) throws {
         try device.lockForConfiguration()
@@ -133,10 +150,26 @@ private extension CameraManager {
 // MARK: Cancel
 extension CameraManager {
     func cancel() {
-        captureSession = captureSession.stopRunningAndReturnNewInstance()
-        motionManager.reset()
-        videoOutput.reset()
+        lifecycleGeneration = UUID()
+        // Remove the observer registered against the old session before replacing it.
         notificationCenterManager.reset()
+        videoOutput.reset()
+        cameraLayer.session = nil
+        if let previousStart = sessionStartTask, let oldSession = captureSession as? AVCaptureSession {
+            previousStart.cancel()
+            // Never call startRunning and stopRunning concurrently on the same session.
+            // The next setup waits for this cleanup instead of touching the closed session.
+            sessionStartTask = Task.detached {
+                await previousStart.value
+                _ = oldSession.stopRunningAndReturnNewInstance()
+            }
+            captureSession = AVCaptureSession()
+        } else {
+            sessionStartTask?.cancel()
+            captureSession = captureSession.stopRunningAndReturnNewInstance()
+        }
+        photoOutput = .init()
+        motionManager.reset()
     }
 }
 
@@ -155,6 +188,28 @@ extension CameraManager {
             case .video: videoOutput.toggleRecording()
         }
     }
+}
+
+public extension CameraManager {
+    var videoRecordingState: MCameraVideoRecordingState { videoOutput.state }
+
+    /// Session notifications queued before a retake or close are unrelated to the current camera.
+    func isCurrentCaptureSession(_ object: Any?) -> Bool {
+        guard let current = captureSession as? AVCaptureSession,
+              let source = object as? AVCaptureSession else { return false }
+        return current === source
+    }
+
+    /// Returns whether the explicit start was accepted. The delegate confirms actual recording.
+    @discardableResult
+    func startVideoRecording() -> Bool {
+        guard attributes.outputType == .video, !isChanging else { return false }
+        return videoOutput.startRecording()
+    }
+
+    /// A stop never toggles the output into a new recording, including during startup.
+    @discardableResult
+    func stopVideoRecording() -> Bool { videoOutput.stopRecording() }
 }
 
 // MARK: Set Captured Media
@@ -371,6 +426,10 @@ private extension CameraManager {
 // MARK: Set Resolution
 extension CameraManager {
     func getMaxResolution() -> AVCaptureSession.Preset {
+        #if targetEnvironment(simulator)
+        return .hd1920x1080
+        #endif
+
         guard let resolution = getCameraInput()?.device.maxResolution else { fatalError() }
         if resolution.width == 1280 {
             return .hd1280x720
